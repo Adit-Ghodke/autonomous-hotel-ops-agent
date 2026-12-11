@@ -1,0 +1,11 @@
+.env
+state_cache.json
+state_cache.json.tmp
+hotel_run.log
+decisions.jsonl
+notices.log
+manual_commands.jsonl
+.hotel_api_ratelimit.lock
+__pycache__/
+.pytest_cache/
+*.pyc
