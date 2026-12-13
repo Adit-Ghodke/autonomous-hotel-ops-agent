@@ -33,8 +33,9 @@ def _load_local_state() -> HotelState:
     return st
 
 
-def _append_manual_command(record: dict[str, Any], path: Path = MANUAL_COMMANDS_FILE) -> None:
-    with path.open("a", encoding="utf-8") as fh:
+def _append_manual_command(record: dict[str, Any], path: Optional[Path] = None) -> None:
+    target = path or MANUAL_COMMANDS_FILE
+    with target.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
@@ -68,6 +69,14 @@ def _cmd_assign(api: ApiClient, args: argparse.Namespace, *, is_move: bool = Fal
     except ApiError as exc:
         print(f"Warning: could not fetch live /rooms ({exc}); validating against local cache.")
 
+    if not st.bookings:
+        try:
+            st.apply_bookings_snapshot(api.get_bookings())
+        except ApiError:
+            pass
+
+    claims = st._active_room_claims(exclude_booking_id=b_id)
+    displaced_bid: Optional[str] = None
     warnings: list[str] = []
     rm = st.rooms.get(r_id)
     if rm is None:
@@ -77,6 +86,15 @@ def _cmd_assign(api: ApiClient, args: argparse.Namespace, *, is_move: bool = Fal
             warnings.append(f"Room {r_id} is marked BLOCKED ({rm.blocked_reason or st.blocked_floors.get(rm.floor)}).")
         if rm.occupied_by and rm.occupied_by != b_id:
             warnings.append(f"Room {r_id} is currently occupied by {rm.occupied_by}.")
+        elif r_id in claims:
+            claim_bid = claims[r_id]
+            claim_bk = st.bookings.get(claim_bid)
+            guest_lbl = claim_bk.guest if claim_bk and claim_bk.guest else claim_bid
+            status_lbl = claim_bk.status if claim_bk else "unknown"
+            displaced_bid = claim_bid
+            warnings.append(
+                f"Room {r_id} is already pre-assigned/claimed by {claim_bid} ({guest_lbl}, status={status_lbl})."
+            )
         if not rm.clean:
             warnings.append(f"Room {r_id} is currently DIRTY.")
 
@@ -103,6 +121,40 @@ def _cmd_assign(api: ApiClient, args: argparse.Namespace, *, is_move: bool = Fal
 
     if warnings and not _confirm_risky(warnings, force=args.force, yes=args.yes):
         return 2
+
+    # If overriding a pre-assigned room, relocate that upcoming booking on the server FIRST
+    if displaced_bid is not None and (rm is None or rm.occupied_by is None):
+        claim_bk = st.bookings.get(displaced_bid)
+        if claim_bk is not None and claim_bk.status in ("confirmed", "arrived"):
+            if rm is not None:
+                rm.occupied_by = b_id
+            claim_bk.room = None
+            claim_bk.planned_room = None
+            sel = st.select_room_for_booking(displaced_bid)
+            if sel.selected_room and sel.selected_room != r_id:
+                ok_alt, _ = st.validate_assign(displaced_bid, sel.selected_room)
+                if ok_alt:
+                    alt_raw = st.rooms[sel.selected_room].raw_id
+                    try:
+                        alt_res = api.assign(displaced_bid, alt_raw)
+                        claim_bk.room = sel.selected_room
+                        print(
+                            f"Relocated upcoming booking {displaced_bid} from {r_id} -> {sel.selected_room} first: "
+                            + json.dumps(alt_res, ensure_ascii=False)
+                        )
+                        _append_manual_command(
+                            {
+                                "action": "assign",
+                                "booking_id": displaced_bid,
+                                "room": sel.selected_room,
+                                "reason": f"Auto-relocated from {r_id} before manual {b_id} assignment",
+                            }
+                        )
+                    except ApiError as exc:
+                        print(
+                            f"Warning: could not relocate {displaced_bid} from {r_id} before assigning {b_id}: {exc}",
+                            file=sys.stderr,
+                        )
 
     raw_room = rm.raw_id if rm is not None else r_id
     res = api.assign(b_id, raw_room)

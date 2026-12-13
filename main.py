@@ -241,15 +241,30 @@ class HotelBot:
 
     def _apply_manual_command(self, cmd: dict[str, Any]) -> None:
         action = str(cmd.get("action") or "")
+        displaced_bids: list[str] = []
+        displaced_room = ""
         with self.state.lock:
             if action in ("assign", "move"):
                 b_id = str(cmd.get("booking_id") or "")
                 r_id = normalize_room_id(cmd.get("room") or "")
+                displaced_room = r_id
                 bk = self.state.bookings.get(b_id)
                 if bk:
                     old_room = bk.room
                     if old_room and old_room in self.state.rooms and self.state.rooms[old_room].occupied_by == b_id:
                         self.state.rooms[old_room].occupied_by = None
+                    # Clear any other booking's pre-assignment/claim on r_id so two bookings never share a room
+                    for other_id, other_bk in self.state.bookings.items():
+                        if other_id == b_id or other_bk.status in ("cancelled", "checked_out"):
+                            continue
+                        if other_bk.room == r_id or other_bk.planned_room == r_id:
+                            if other_bk.status != "checked_in":
+                                other_bk.room = None
+                                other_bk.planned_room = None
+                                other_bk.field_event_ids["room"] = max(
+                                    other_bk.field_event_ids.get("room", 0), self.state.event_cursor + 1
+                                )
+                                displaced_bids.append(other_id)
                     bk.room = r_id
                     bk.planned_room = None
                     bk.field_event_ids["room"] = max(bk.field_event_ids.get("room", 0), self.state.event_cursor + 1)
@@ -306,6 +321,22 @@ class HotelBot:
             source="manual_override",
         )
         self.state.save_cache()
+        for d_bid in displaced_bids:
+            self.logger.warning(
+                "Manual assign to %s displaced pre-assigned booking %s; reassigning immediately on server",
+                displaced_room,
+                d_bid,
+            )
+            sel = self.state.select_room_for_booking(d_bid)
+            if sel.selected_room:
+                ok, _ = self.state.validate_assign(d_bid, sel.selected_room)
+                if ok:
+                    self._perform_assign(
+                        d_bid,
+                        sel.selected_room,
+                        reason=f"Auto-relocated after manual override took room {displaced_room}",
+                        candidates_log=[c.to_dict() for c in sel.candidates if c.eligible or c.rejection_reason],
+                    )
 
     # ------------------------------------------------------------------
     # Notice Handling
@@ -944,6 +975,20 @@ class HotelBot:
         with self.state.lock:
             if old_room and old_room in self.state.rooms and self.state.rooms[old_room].occupied_by == booking_id:
                 self.state.rooms[old_room].occupied_by = None
+            for other_id, other_bk in self.state.bookings.items():
+                if other_id != booking_id and other_bk.status not in ("cancelled", "checked_out", "checked_in"):
+                    if other_bk.room == room_id or other_bk.planned_room == room_id:
+                        self.logger.warning(
+                            "Clearing displaced pre-assignment %s on room %s after assigning %s",
+                            other_id,
+                            room_id,
+                            booking_id,
+                        )
+                        other_bk.room = None
+                        other_bk.planned_room = None
+                        other_bk.field_event_ids["room"] = max(
+                            other_bk.field_event_ids.get("room", 0), self.state.event_cursor + 1
+                        )
             bk.room = room_id
             bk.planned_room = None
             bk.field_event_ids["room"] = max(bk.field_event_ids.get("room", 0), self.state.event_cursor + 1)

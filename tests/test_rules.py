@@ -1160,6 +1160,157 @@ def test_notice_vertical_column_above_and_below(tmp_path: Path) -> None:
     assert plan.deadline_at == "17:11:00"
 
 
+def test_manual_override_blocks_and_relocates_preassigned_room(tmp_path: Path, monkeypatch) -> None:
+    """Moving Ines into 402 when Carla is pre-assigned to 402 must warn/block without --force, and relocate Carla first with --force."""
+    import argparse
+    import manual_override
+    from hotel_state import ALL_ROOMS
+
+    cache_file = tmp_path / "state_cache.json"
+    manual_file = tmp_path / "manual_commands.jsonl"
+    monkeypatch.setattr(manual_override, "STATE_CACHE_FILE", cache_file)
+    monkeypatch.setattr(manual_override, "MANUAL_COMMANDS_FILE", manual_file)
+
+    st = HotelState(cache_path=cache_file)
+    st.update_hotel_time("15:37")
+    st.bookings["B5819"] = Booking(
+        booking_id="B5819",
+        guest="Ines Young",
+        room_type="single",
+        status="checked_in",
+        room="401",
+        room_type_known=True,
+    )
+    st.rooms["401"].occupied_by = "B5819"
+    st.bookings["B5891"] = Booking(
+        booking_id="B5891",
+        guest="Carla Taylor",
+        room_type="single",
+        status="confirmed",
+        room="402",
+        arrival_time="15:53",
+        room_type_known=True,
+    )
+    st.save_cache()
+
+    class MockManualApi:
+        def __init__(self) -> None:
+            self.assigns: list[tuple[str, str]] = []
+
+        def get_rooms(self):
+            return [
+                {
+                    "room": int(r),
+                    "floor": int(r[0]),
+                    "type": room_type_from_number(r),
+                    "occupied_by": "B5819" if r == "401" else None,
+                    "clean": True,
+                    "cleaner_inside": False,
+                }
+                for r in ALL_ROOMS
+            ]
+
+        def get_bookings(self):
+            return []
+
+        def assign(self, booking_id: str, room_id: str):
+            self.assigns.append((booking_id, str(room_id)))
+            return {"ok": True, "hotel_time": "15:37"}
+
+    api = MockManualApi()
+    # 1. Without --force: blocked because 402 is pre-assigned to B5891!
+    rc_blocked = manual_override._cmd_assign(
+        api,  # type: ignore[arg-type]
+        argparse.Namespace(booking="B5819", room="402", reason="Move from 401", force=False, yes=True),
+        is_move=True,
+    )
+    assert rc_blocked == 2
+    assert api.assigns == []
+
+    # 2. With --force --yes: relocates Carla (B5891) FIRST, then moves Ines (B5819) into 402!
+    rc_forced = manual_override._cmd_assign(
+        api,  # type: ignore[arg-type]
+        argparse.Namespace(booking="B5819", room="402", reason="Move from 401", force=True, yes=True),
+        is_move=True,
+    )
+    assert rc_forced == 0
+    assert len(api.assigns) == 2
+    assert api.assigns[0][0] == "B5891"
+    assert api.assigns[0][1] != "402"
+    assert api.assigns[1] == ("B5819", "402")
+
+
+def test_main_apply_manual_command_reassigns_displaced_booking(tmp_path: Path) -> None:
+    """If a manual move takes a room pre-assigned to an upcoming booking, main.py immediately reassigns the displaced booking."""
+    import logging
+    from api_client import GlobalRateLimiter
+    from hotel_state import ALL_ROOMS
+    from logging_utils import DecisionLogger, NoticePresenter
+    from main import HotelBot
+
+    st = HotelState(cache_path=tmp_path / "cache_disp.json")
+    st.update_hotel_time("15:37")
+    st.bookings["B5819"] = Booking(
+        booking_id="B5819",
+        guest="Ines Young",
+        room_type="single",
+        status="checked_in",
+        room="401",
+        room_type_known=True,
+    )
+    st.rooms["401"].occupied_by = "B5819"
+    st.bookings["B5891"] = Booking(
+        booking_id="B5891",
+        guest="Carla Taylor",
+        room_type="single",
+        status="confirmed",
+        room="402",
+        arrival_time="15:53",
+        room_type_known=True,
+    )
+
+    class DispApi:
+        def __init__(self) -> None:
+            self.rate_limiter = GlobalRateLimiter(min_interval_s=0.25, lock_file=tmp_path / "disp.lock")
+            self.assigns: list[tuple[str, int]] = []
+
+        def assign(self, booking_id: str, room_id: int | str):
+            self.assigns.append((booking_id, int(room_id)))
+            return {"ok": True, "hotel_time": "15:37"}
+
+        def get_rooms(self):
+            return [
+                {
+                    "room": int(r),
+                    "floor": int(r[0]),
+                    "type": room_type_from_number(r),
+                    "occupied_by": None,
+                    "clean": True,
+                    "cleaner_inside": False,
+                }
+                for r in ALL_ROOMS
+            ]
+
+    api = DispApi()
+    bot = HotelBot(
+        api=api,  # type: ignore[arg-type]
+        state=st,
+        ai=AiEngine(disable_llm=True),
+        decision_log=DecisionLogger(tmp_path / "dec_disp.jsonl"),
+        notice_presenter=NoticePresenter(tmp_path / "not_disp.log"),
+        logger=logging.getLogger("hotel.disp"),
+        manual_commands_path=tmp_path / "man_disp.jsonl",
+    )
+
+    bot._apply_manual_command({"action": "move", "booking_id": "B5819", "room": "402", "reason": "Move out of 401"})
+    assert st.bookings["B5819"].room == "402"
+    assert st.bookings["B5891"].room not in (None, "402")
+    assert len(api.assigns) == 1
+    assert api.assigns[0][0] == "B5891"
+    assert api.assigns[0][1] != 402
+
+
+
 
 
 
